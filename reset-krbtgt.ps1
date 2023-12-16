@@ -1,23 +1,28 @@
 function Test-RpcToHost{
     Param([string]$Hostname)
+    
     Try {$RpcPingResult = rpcping.exe -s $Hostname -u 9 -a connect} # Attempt to RPCPING the target host
-  
+    
     # Check for RPCPING.exe command and execution errors
-    Catch [System.Exception]
+    Catch [System.Exception] 
         {
         If ($Error.FullyQualifiedErrorId -eq 'CommandNotFoundException') {Write-host -ForegroundColor Red "The 'RPCPING.exe' utility is not available. Install it and/or add its location to the path and retry... exiting."; Exit}
         Write-host -ForegroundColor Red "An unknown error occurred when attempting to execute 'RPCPING.exe'... exiting."; Exit
-        }
+        } 
 
     # Check output of RPCPING for success
-    If ($RpcPingResult -like "*Completed*") {Return (New-Object -TypeName PSObject -Property @{'Success'=$true; 'Message'="$Hostname - RPC connectivity successful."})}
-
+    If ($RpcPingResult -like "*effectu*" -or $RpcPingResult -like "*Completed*") {Return (New-Object -TypeName PSObject -Property @{'Success'=$true; 'Message'="$Hostname - RPC connectivity successful."})}
+        
     # Check output of RPCPING for exceptions
     If ($RpcPingResult -like "*Exception 5*")    {Return (New-Object -TypeName PSObject -Property @{'Success'=$false; 'Message'="$Hostname - Access is denied. Ensure your credentials have the required rights on the target host."})}
     If ($RpcPingResult -like "*Exception 1722*") {Return (New-Object -TypeName PSObject -Property @{'Success'=$false; 'Message'="$Hostname - RPC server unavailable. Check firewall rules and name resolution for the target host."})}
     If ($RpcPingResult -like "*Exception*")      {Return (New-Object -TypeName PSObject -Property @{'Success'=$false; 'Message'="$Hostname - RPC to the target host failed for an unknown reason."})}
 }
 
+
+#==============================================================================================================
+#PW generator
+#==============================================================================================================
 function Confirm-CtmADPasswordIsComplex
     {
     Param(
@@ -38,7 +43,7 @@ function Confirm-CtmADPasswordIsComplex
         }
     }
 
-function New-CtmADComplexPassword
+function New-CtmADComplexPassword 
     {
     Param(
         [Parameter(Mandatory=$false,ValueFromPipeline=$true)]
@@ -49,10 +54,9 @@ function New-CtmADComplexPassword
     Process
         {
         $Iterations = 0
-
-        Do
+        Do 
             {
-            If ($Iterations -ge 20)
+            If ($Iterations -ge 20) 
                 {
                 Write-Host "Password generation failed to meet complexity after $Iterations attempts, exiting."
                 Return $null
@@ -60,32 +64,35 @@ function New-CtmADComplexPassword
             $Iterations++
             $PWBytes = @()
             $RNG = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
-
-            Do
+            Do 
                 {
                 [byte[]]$Byte = [byte]1
                 $RNG.GetBytes($Byte)
                 If ($Byte[0] -lt 33 -or $Byte[0] -gt 126) { continue }
                 $PWBytes += $Byte[0]
-                }
-            While
+                } 
+            While 
                 ($PWBytes.Count -lt $PwLength)
+
             $Pw = ([char[]]$PWBytes) -join ''
-            }
-        Until
+            } 
+        Until 
             (Confirm-CtmADPasswordIsComplex $Pw)
         Return $Pw
-        }     
+        }      
     }
 
-# DÃ©finir le chemin du rÃ©pertoire de travail du script
+#==============================================================================================================
+
+# Set the path of the script's working directory
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
-# DÃ©finir le nom du fichier journal
+# Set log file name
 $logFileName = "krbtgt-reset-Log.txt"
 $logFilePath = Join-Path -Path $scriptDir -ChildPath $logFileName
 
-# Fonction pour Ã©crire des informations dans le fichier journal
+
+# Function to write information to the log file
 function Write-Log {
     param (
         [string]$message
@@ -95,77 +102,93 @@ function Write-Log {
     $logEntry | Out-File -Append -FilePath $logFilePath
 }
 
-Write-Log "DÃ©but du script."
+Write-Log "Start of script."
 
-# Obtenir la liste des contrÃ´leurs de domaine
+#Variables to define the durations of the first and second reset
+$RSKRBT1 = 29
+$RSKRBT2 = 5
+
+#[System.Environment]::SetEnvironmentVariable('RSKRBT1','29',[System.EnvironmentVariableTarget]::Machine)
+#[System.Environment]::SetEnvironmentVariable('RSKRBT2','5',[System.EnvironmentVariableTarget]::Machine)
+#$Env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
+
+# Get list of domain controllers
 $domainControllers = Get-ADDomainController -Filter * | Select-Object Name,Hostname,Domain,Site
+
 $TargetDomain = Get-AdDomain | Select Name,DNSRoot,NetBIOSName,DomainMode,PDCEmulator
 
-# Parcourir la liste des contrÃ´leurs de domaine
+
+# Browse list of domain controllers
 foreach ($dc in $domainControllers) {
-    Write-Log "VÃ©rification du contrÃ´leur de domaine $($dc.Name)"
-
-    # VÃ©rifier l'Ã©tat de la rÃ©plication
+    Write-Log "Checking the domain controller $($dc.Name)"
+    
+    # Check replication status
     $replicationStatus = Get-ADReplicationPartnerMetadata -Target $dc.Name -Scope server
+    if ($replicationStatus -ne $null -or ($domainControllers.Name).count -eq 1) {
+        Write-Log "Replication with $($dc.Name) is OK."
 
-    if ($replicationStatus -ne $null) {
-        Write-Log "La rÃ©plication avec $($dc.Name) est en bon Ã©tat."
+        # Check RPC connectivity status
 
-        # VÃ©rifier l'Ã©tat de la connectivitÃ© RPC
         $dc | Add-Member -MemberType NoteProperty -Name 'IsPdcEmulator' -Value ($dc.Hostname -eq $TargetDomain.PDCEmulator)
         $dc | Add-Member -MemberType NoteProperty -Name 'IsReachableViaRpc' -Value ((Test-RpcToHost $dc.Hostname).Success)
 
         If (!$dc.IsReachableViaRpc) {
+              
             Write-Log -ForegroundColor Red 'FAILED'
-            Write-Log "La connectivitÃ© RPC avec $($dc.Name) a Ã©chouÃ©."
-            Write-Log "Fin du script."
+            Write-Log "RPC connectivity with $($dc.Name) failed."
+            Write-Log "End of script."
             exit
-
+        
         } else {
-            Write-Log "La connectivitÃ© RPC avec $($dc.Name) est en bon Ã©tat."
-
-            # Identifier le porteur des rÃ´les FSMO
-            $fsmoRoleHolder = Get-ADDomain | Select-Object DomainNamingMaster, InfrastructureMaster, PDCEmulator, RIDMaster, SchemaMaster
+            Write-Log "RPC connectivity with $($dc.Name) is OK."
+            
+            # Identify the master of the FSMO roles
+            $fsmoRoleHolder = Get-ADDomain | Select-Object PDCEmulator
             $fsmoRole = $fsmoRoleHolder.PSObject.Properties | Where-Object { $dc.Hostname -eq $_.Value }
-
+            
             if ($fsmoRole) {
-                Write-Log "Le contrÃ´leur de domaine $($dc.Name) est le porteur des rÃ´les FSMO : $($fsmoRole.Name)"
-
-                # Obtenir la date de la derniÃ¨re rÃ©initialisation du compte krbtgt
+                Write-Log "The domain controller $($dc.Name) is a FSMO master : $($fsmoRole.Name)"
+                
+                # Get date of last krbtgt account reset
                 $krbtgtDT = Get-ADuser krbtgt -Properties PasswordLastSet | Select-Object PasswordLastSet
                 $currentDate = Get-Date
                 $interval = $currentDate - $krbtgtDT.PasswordLastSet
-            
-                if ($interval.TotalDays -gt 0.01) {  # Si la derniÃ¨re rÃ©initialisation date de plus de 90 jours
-                    Write-Log "La derniÃ¨re réinitialisation du compte krbtgt sur $($dc.Name) date de plus de 3 mois."         
 
-                    # RÃ©initialiser le mot de passe krbtgt sur le porteur des rÃ´les FSMO
+                
+                if ($interval.TotalDays -gt $RSKRBT1 -or $interval.TotalDays -gt $RSKRBT2 -or $interval.TotalDays -eq $null) { 
+                    Write-Log "The last reset of the krbtgt account on $($dc.Name) was more than 1 month ago."
+                    
+                    # Reset the krbtgt password on the FSMO role master
                     try {
                         Set-ADAccountPassword -Identity krbtgt -server $dc.Name -NewPassword (ConvertTo-SecureString ((New-CtmADComplexPassword 32).ToString()) -AsPlainText -Force) -Verbose
-                        Write-Log "RÃ©initialisation du mot de passe krbtgt sur $($dc.Name) effectuÃ©e avec succÃ¨s."
+                        
+                        Write-Log "Reset krbtgt password to $($dc.Name) successfully."
                     } catch {
-                        Write-Log "Erreur lors de la rÃ©initialisation du mot de passe krbtgt sur $($dc.Name): $($_.Exception.Message)"
+                        Write-Log "Error resetting krbtgt password on $($dc.Name): $($_.Exception.Message)"
                     }
                 } else {
-                    Write-Log "Compte krbtgt rÃ©initialisÃ© sur $($dc.Name) il y a $($interval.TotalDays) Jours."
+                    Write-Log "krbtgt account reset to $($dc.Name), $($interval.TotalDays) days ago."
                 }
             }
+
         }
+     
     } else {
-        Write-Log "La rÃ©plication avec $($dc.Name) a Ã©chouÃ©."
-        Write-Log "Fin du script."
+        Write-Log "Replication with $($dc.Name) failed."
+        Write-Log "End of script."
         exit
     }
 }
 
-# Lancer la rÃ©plication avec les autres contrÃ´leurs de domaine
+# Start replication with other domain controllers
 $otherDCs = $domainControllers | Where-Object { $_.Name -ne $fsmoRoleHolder.$($fsmoRole.Name) }
 foreach ($dc in $otherDCs) {
-    Write-Log "Lancer la rÃ©plication depuis $($fsmoRoleHolder.$($fsmoRole.Name)) vers $($dc.Name)"
+    Write-Log "Start replication from $($fsmoRoleHolder.$($fsmoRole.Name)) to $($dc.Name)"
     repadmin /syncall /A /e /P /d /q $($fsmoRoleHolder.$($fsmoRole.Name)) $($dc.Name)
-    Write-Log "RÃ©plication forcÃ©e vers $($dc.Name) terminÃ©e."
+    Write-Log "Forced replication to $($dc.Name) completed."
 }
-Write-Log "Le script est terminÃ©."
 
-# Afficher le contenu du fichier journal
-Get-Content -Path $logFilePath 
+Write-Log "The script is finished."
+
+# View log file contents
+Get-Content -Path $logFilePath
