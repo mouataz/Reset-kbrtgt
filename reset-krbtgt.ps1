@@ -1,194 +1,297 @@
-function Test-RpcToHost{
-    Param([string]$Hostname)
-    
-    Try {$RpcPingResult = rpcping.exe -s $Hostname -u 9 -a connect} # Attempt to RPCPING the target host
-    
-    # Check for RPCPING.exe command and execution errors
-    Catch [System.Exception] 
-        {
-        If ($Error.FullyQualifiedErrorId -eq 'CommandNotFoundException') {Write-host -ForegroundColor Red "The 'RPCPING.exe' utility is not available. Install it and/or add its location to the path and retry... exiting."; Exit}
-        Write-host -ForegroundColor Red "An unknown error occurred when attempting to execute 'RPCPING.exe'... exiting."; Exit
-        } 
+#Requires -Version 5.1
+#Requires -Modules ActiveDirectory
+<#
+.SYNOPSIS
+    Réinitialisation planifiée et contrôlée du mot de passe du compte krbtgt (cycle en deux resets).
 
-    # Check output of RPCPING for success
-    If ($RpcPingResult -like "*effectu*" -or $RpcPingResult -like "*Completed*") {Return (New-Object -TypeName PSObject -Property @{'Success'=$true; 'Message'="$Hostname - RPC connectivity successful."})}
-        
-    # Check output of RPCPING for exceptions
-    If ($RpcPingResult -like "*Exception 5*")    {Return (New-Object -TypeName PSObject -Property @{'Success'=$false; 'Message'="$Hostname - Access is denied. Ensure your credentials have the required rights on the target host."})}
-    If ($RpcPingResult -like "*Exception 1722*") {Return (New-Object -TypeName PSObject -Property @{'Success'=$false; 'Message'="$Hostname - RPC server unavailable. Check firewall rules and name resolution for the target host."})}
-    If ($RpcPingResult -like "*Exception*")      {Return (New-Object -TypeName PSObject -Property @{'Success'=$false; 'Message'="$Hostname - RPC to the target host failed for an unknown reason."})}
-}
+.DESCRIPTION
+    Cycle géré par le script :
+      1. Reset n°1 quand le mot de passe krbtgt a plus de -FirstResetAgeDays jours.
+      2. Reset n°2 quand le reset n°1 a été fait par ce script et date d'au moins -SecondResetDelayHours heures.
+    Le compte krbtgt garde un historique de 2 mots de passe : il faut donc deux resets pour invalider
+    les anciennes clés. Microsoft impose d'attendre au moins la durée de vie max d'un ticket
+    (10 h par défaut) entre les deux resets.
 
+    Avant chaque reset : vérification RPC + santé de réplication sur tous les DC inscriptibles.
+    Après chaque reset : réplication de l'objet krbtgt seul (Sync-ADObject) depuis le PDC vers chaque DC,
+    puis vérification que chaque DC voit bien la nouvelle date PasswordLastSet.
 
-#==============================================================================================================
-#PW generator
-#==============================================================================================================
-function Confirm-CtmADPasswordIsComplex
-    {
-    Param(
-    [Parameter(Mandatory=$true,ValueFromPipeline=$true)]
-    [string]
-    $Pw
-    )
-        Process
-        {
-        $CriteriaMet = 0
-        If ($Pw -cmatch '[A-Z]') {$CriteriaMet++}
-        If ($Pw -cmatch '[a-z]') {$CriteriaMet++}
-        If ($Pw -match '\d') {$CriteriaMet++}
-        If ($Pw -match '[\^~!@#$%^&*_+=`|\\(){}\[\]:;"''<>,.?/]') {$CriteriaMet++}
-        If ($CriteriaMet -lt 3) {Return $false}
-        If ($Pw.Length -lt 6) {Return $false}
-        Return $true
-        }
-    }
+    Les RODC sont exclus : ils ont leur propre compte krbtgt_XXXXX.
 
-function New-CtmADComplexPassword 
-    {
-    Param(
-        [Parameter(Mandatory=$false,ValueFromPipeline=$true)]
-        [ValidateRange(6,127)]
-        [Int]
-        $PwLength=24
-    )
-    Process
-        {
-        $Iterations = 0
-        Do 
-            {
-            If ($Iterations -ge 20) 
-                {
-                Write-Host "Password generation failed to meet complexity after $Iterations attempts, exiting."
-                Return $null
-                }
-            $Iterations++
-            $PWBytes = @()
-            $RNG = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
-            Do 
-                {
-                [byte[]]$Byte = [byte]1
-                $RNG.GetBytes($Byte)
-                If ($Byte[0] -lt 33 -or $Byte[0] -gt 126) { continue }
-                $PWBytes += $Byte[0]
-                } 
-            While 
-                ($PWBytes.Count -lt $PwLength)
+.PARAMETER FirstResetAgeDays
+    Âge minimal (jours) du mot de passe krbtgt avant de lancer le reset n°1. Défaut : 29.
 
-            $Pw = ([char[]]$PWBytes) -join ''
-            } 
-        Until 
-            (Confirm-CtmADPasswordIsComplex $Pw)
-        Return $Pw
-        }      
-    }
+.PARAMETER SecondResetDelayHours
+    Délai (heures) entre le reset n°1 et le reset n°2. Minimum 10 (durée de vie par défaut d'un TGT).
+    Si la stratégie Kerberos du domaine a été allongée, augmenter cette valeur. Défaut : 120 (5 jours).
 
-#==============================================================================================================
+.PARAMETER Force
+    Lance le prochain reset du cycle sans tenir compte de l'âge du mot de passe
+    (le délai minimal entre reset n°1 et n°2 reste appliqué).
 
-# Set the path of the script's working directory
-$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+.EXAMPLE
+    .\reset-krbtgt.ps1 -WhatIf
+    Simulation : contrôles complets, aucun reset.
 
-# Set log file name
-$logFileName = "krbtgt-reset-Log.txt"
-$logFilePath = Join-Path -Path $scriptDir -ChildPath $logFileName
+.EXAMPLE
+    .\reset-krbtgt.ps1 -FirstResetAgeDays 29 -SecondResetDelayHours 120
+#>
+[CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High')]
+param(
+    [ValidateRange(1, 3650)]
+    [int]$FirstResetAgeDays = 29,
 
+    [ValidateRange(10, 8760)]
+    [int]$SecondResetDelayHours = 120,
 
-# Function to write information to the log file
+    [string]$LogPath,
+
+    [string]$StatePath,
+
+    [switch]$Force
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+# --------------------------------------------------------------------------------------------
+# Chemins (fonctionne aussi si le script est lancé hors fichier, ex. copié dans une console)
+# --------------------------------------------------------------------------------------------
+$scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+if (-not $LogPath)   { $LogPath   = Join-Path $scriptDir 'krbtgt-reset-Log.txt' }
+if (-not $StatePath) { $StatePath = Join-Path $scriptDir 'krbtgt-reset-State.json' }
+
+# --------------------------------------------------------------------------------------------
+# Journalisation : fichier + console, avec niveau
+# --------------------------------------------------------------------------------------------
 function Write-Log {
-    param (
-        [string]$message
+    param(
+        [Parameter(Mandatory)][string]$Message,
+        [ValidateSet('INFO', 'WARN', 'ERROR', 'OK')][string]$Level = 'INFO'
     )
-    $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-    $logEntry = "$timestamp - $message"
-    $logEntry | Out-File -Append -FilePath $logFilePath
+    $entry = '{0} [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
+    Add-Content -Path $LogPath -Value $entry -Encoding UTF8
+    $color = switch ($Level) { 'ERROR' { 'Red' } 'WARN' { 'Yellow' } 'OK' { 'Green' } default { 'Gray' } }
+    Write-Host $entry -ForegroundColor $color
 }
 
-Write-Log "Start of script."
+function Stop-Script {
+    param([string]$Reason, [int]$Code = 1)
+    Write-Log $Reason -Level ERROR
+    Write-Log "Fin du script (code $Code)."
+    exit $Code
+}
 
-#Variables to define the durations of the first and second reset
-$RSKRBT1 = 29
-$RSKRBT2 = 5
+# --------------------------------------------------------------------------------------------
+# Test RPC via rpcping.exe
+# --------------------------------------------------------------------------------------------
+function Test-RpcToHost {
+    param([Parameter(Mandatory)][string]$Hostname)
 
-#[System.Environment]::SetEnvironmentVariable('RSKRBT1','29',[System.EnvironmentVariableTarget]::Machine)
-#[System.Environment]::SetEnvironmentVariable('RSKRBT2','5',[System.EnvironmentVariableTarget]::Machine)
-#$Env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
+    if (-not (Get-Command rpcping.exe -ErrorAction SilentlyContinue)) {
+        return [pscustomobject]@{ Success = $false; Message = "rpcping.exe introuvable dans le PATH." }
+    }
 
-# Get list of domain controllers
-$domainControllers = Get-ADDomainController -Filter * | Select-Object Name,Hostname,Domain,Site
+    # En PS 5.1, stderr d'un exe natif + ErrorActionPreference=Stop lèverait une exception : on l'assouplit localement
+    $ErrorActionPreference = 'Continue'
+    $output = (& rpcping.exe -s $Hostname -u 9 -a connect 2>&1 | Out-String)
 
-$TargetDomain = Get-AdDomain | Select Name,DNSRoot,NetBIOSName,DomainMode,PDCEmulator
+    # Sortie FR ("effectué") ou EN ("Completed")
+    if ($output -match 'effectu|Completed') {
+        return [pscustomobject]@{ Success = $true;  Message = "$Hostname - connectivité RPC OK." }
+    }
+    if ($output -match 'Exception 5\b')    { $msg = 'accès refusé (droits insuffisants sur la cible).' }
+    elseif ($output -match 'Exception 1722') { $msg = 'serveur RPC indisponible (pare-feu / résolution DNS).' }
+    else { $msg = "échec RPC non identifié. Sortie : $($output.Trim())" }
+    return [pscustomobject]@{ Success = $false; Message = "$Hostname - $msg" }
+}
 
+# --------------------------------------------------------------------------------------------
+# Générateur de mot de passe (compatible Windows PowerShell 5.1 et PowerShell 7)
+# Note : pour krbtgt, AD génère de toute façon son propre mot de passe fort,
+# indépendamment de la valeur fournie. On fournit quand même une valeur aléatoire robuste.
+# --------------------------------------------------------------------------------------------
+function New-RandomPassword {
+    param([ValidateRange(16, 127)][int]$Length = 32)
 
-# Browse list of domain controllers
-foreach ($dc in $domainControllers) {
-    Write-Log "Checking the domain controller $($dc.Name)"
-    
-    # Check replication status
-    $replicationStatus = Get-ADReplicationPartnerMetadata -Target $dc.Name -Scope server
-    if ($replicationStatus -ne $null -or ($domainControllers.Name).count -eq 1) {
-        Write-Log "Replication with $($dc.Name) is OK."
-
-        # Check RPC connectivity status
-
-        $dc | Add-Member -MemberType NoteProperty -Name 'IsPdcEmulator' -Value ($dc.Hostname -eq $TargetDomain.PDCEmulator)
-        $dc | Add-Member -MemberType NoteProperty -Name 'IsReachableViaRpc' -Value ((Test-RpcToHost $dc.Hostname).Success)
-
-        If (!$dc.IsReachableViaRpc) {
-              
-            Write-Log -ForegroundColor Red 'FAILED'
-            Write-Log "RPC connectivity with $($dc.Name) failed."
-            Write-Log "End of script."
-            exit
-        
-        } else {
-            Write-Log "RPC connectivity with $($dc.Name) is OK."
-            
-            # Identify the master of the FSMO roles
-            $fsmoRoleHolder = Get-ADDomain | Select-Object PDCEmulator
-            $fsmoRole = $fsmoRoleHolder.PSObject.Properties | Where-Object { $dc.Hostname -eq $_.Value }
-            
-            if ($fsmoRole) {
-                Write-Log "The domain controller $($dc.Name) is a FSMO master : $($fsmoRole.Name)"
-                
-                # Get date of last krbtgt account reset
-                $krbtgtDT = Get-ADuser krbtgt -Properties PasswordLastSet | Select-Object PasswordLastSet
-                $currentDate = Get-Date
-                $interval = $currentDate - $krbtgtDT.PasswordLastSet
-
-                
-                if ($interval.TotalDays -gt $RSKRBT1 -or $interval.TotalDays -gt $RSKRBT2 -or $interval.TotalDays -eq $null) { 
-                    Write-Log "The last reset of the krbtgt account on $($dc.Name) was more than 1 month ago."
-                    
-                    # Reset the krbtgt password on the FSMO role master
-                    try {
-                        Set-ADAccountPassword -Identity krbtgt -server $dc.Name -NewPassword (ConvertTo-SecureString ((New-CtmADComplexPassword 32).ToString()) -AsPlainText -Force) -Verbose
-                        
-                        Write-Log "Reset krbtgt password to $($dc.Name) successfully."
-                    } catch {
-                        Write-Log "Error resetting krbtgt password on $($dc.Name): $($_.Exception.Message)"
-                    }
-                } else {
-                    Write-Log "krbtgt account reset to $($dc.Name), $($interval.TotalDays) days ago."
-                }
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        do {
+            $chars = New-Object System.Collections.Generic.List[char]
+            $buffer = New-Object byte[] 1
+            while ($chars.Count -lt $Length) {
+                $rng.GetBytes($buffer)
+                # ASCII imprimable 33..126 ; rejet du reste (pas de biais)
+                if ($buffer[0] -ge 33 -and $buffer[0] -le 126) { $chars.Add([char]$buffer[0]) }
             }
+            $pw = -join $chars
+        } until (
+            ($pw -cmatch '[A-Z]') -and ($pw -cmatch '[a-z]') -and ($pw -match '\d') -and ($pw -match '[^A-Za-z0-9]')
+        )
+        return $pw
+    }
+    finally { $rng.Dispose() }
+}
 
+# --------------------------------------------------------------------------------------------
+# État du cycle (reset n°1 / n°2)
+# --------------------------------------------------------------------------------------------
+function Get-ResetState {
+    if (Test-Path $StatePath) {
+        try { return Get-Content $StatePath -Raw | ConvertFrom-Json }
+        catch { Write-Log "Fichier d'état illisible ($StatePath), il sera ignoré." -Level WARN }
+    }
+    return $null
+}
+
+function Save-ResetState {
+    param([int]$Stage, [datetime]$PasswordLastSet)
+    [pscustomobject]@{
+        Stage           = $Stage
+        PasswordLastSet = $PasswordLastSet.ToUniversalTime().ToString('o')
+        Domain          = $domain.DNSRoot
+        SavedAt         = (Get-Date).ToUniversalTime().ToString('o')
+    } | ConvertTo-Json | Set-Content -Path $StatePath -Encoding UTF8
+}
+
+# --------------------------------------------------------------------------------------------
+# Vérification de la réplication de l'objet krbtgt sur tous les DC
+# --------------------------------------------------------------------------------------------
+function Sync-KrbtgtToAllDCs {
+    param([datetime]$ExpectedPwdLastSet)
+
+    $allOk = $true
+    foreach ($dc in $writableDCs | Where-Object { $_.HostName -ne $pdc }) {
+        try {
+            Sync-ADObject -Object $krbtgt.DistinguishedName -Source $pdc -Destination $dc.HostName
+            $seen = (Get-ADUser -Identity $krbtgt.DistinguishedName -Server $dc.HostName -Properties PasswordLastSet).PasswordLastSet
+            if ($seen -eq $ExpectedPwdLastSet) {
+                Write-Log "$($dc.HostName) : nouvelle clé krbtgt répliquée (PasswordLastSet = $seen)." -Level OK
+            } else {
+                Write-Log "$($dc.HostName) : PasswordLastSet = $seen, attendu $ExpectedPwdLastSet." -Level ERROR
+                $allOk = $false
+            }
+        } catch {
+            Write-Log "$($dc.HostName) : échec de réplication de krbtgt : $($_.Exception.Message)" -Level ERROR
+            $allOk = $false
         }
-     
-    } else {
-        Write-Log "Replication with $($dc.Name) failed."
-        Write-Log "End of script."
-        exit
+    }
+    return $allOk
+}
+
+# ============================================================================================
+# Début
+# ============================================================================================
+Write-Log "Début du script. Paramètres : FirstResetAgeDays=$FirstResetAgeDays, SecondResetDelayHours=$SecondResetDelayHours, Force=$Force, WhatIf=$WhatIfPreference"
+
+try {
+    $domain = Get-ADDomain
+    $pdc    = $domain.PDCEmulator
+    $writableDCs = @(Get-ADDomainController -Filter * -Server $pdc | Where-Object { -not $_.IsReadOnly })
+    $krbtgt = Get-ADUser -Identity krbtgt -Server $pdc -Properties PasswordLastSet
+} catch {
+    Stop-Script "Impossible d'interroger l'AD : $($_.Exception.Message)"
+}
+
+Write-Log "Domaine $($domain.DNSRoot) - PDC : $pdc - DC inscriptibles : $(($writableDCs.HostName) -join ', ')"
+
+# --------------------------------------------------------------------------------------------
+# 1. Pré-contrôles : RPC + santé de réplication sur chaque DC inscriptible
+# --------------------------------------------------------------------------------------------
+foreach ($dc in $writableDCs) {
+    $rpc = Test-RpcToHost -Hostname $dc.HostName
+    if (-not $rpc.Success) { Stop-Script "Pré-contrôle RPC KO : $($rpc.Message)" }
+    Write-Log $rpc.Message -Level OK
+
+    if ($writableDCs.Count -gt 1) {
+        try {
+            $partners = @(Get-ADReplicationPartnerMetadata -Target $dc.HostName -Scope Server -Partition $domain.DistinguishedName)
+        } catch {
+            Stop-Script "$($dc.HostName) : lecture des métadonnées de réplication impossible : $($_.Exception.Message)"
+        }
+        if ($partners.Count -eq 0) { Stop-Script "$($dc.HostName) : aucun partenaire de réplication trouvé." }
+
+        $failed = @($partners | Where-Object { $_.LastReplicationResult -ne 0 })
+        if ($failed.Count -gt 0) {
+            $detail = ($failed | ForEach-Object { "$($_.Partner) (code $($_.LastReplicationResult))" }) -join '; '
+            Stop-Script "$($dc.HostName) : réplication en erreur avec : $detail"
+        }
+        Write-Log "$($dc.HostName) : réplication du domaine OK ($($partners.Count) partenaire(s))." -Level OK
     }
 }
 
-# Start replication with other domain controllers
-$otherDCs = $domainControllers | Where-Object { $_.Name -ne $fsmoRoleHolder.$($fsmoRole.Name) }
-foreach ($dc in $otherDCs) {
-    Write-Log "Start replication from $($fsmoRoleHolder.$($fsmoRole.Name)) to $($dc.Name)"
-    repadmin /syncall /A /e /P /d /q $($fsmoRoleHolder.$($fsmoRole.Name)) $($dc.Name)
-    Write-Log "Forced replication to $($dc.Name) completed."
+# --------------------------------------------------------------------------------------------
+# 2. Décision : quel reset (n°1, n°2 ou rien) ?
+# --------------------------------------------------------------------------------------------
+$now = Get-Date
+if ($null -eq $krbtgt.PasswordLastSet) {
+    $ageHours = [double]::MaxValue
+    Write-Log "PasswordLastSet de krbtgt vide : le mot de passe est considéré comme jamais changé." -Level WARN
+} else {
+    $ageHours = ($now - $krbtgt.PasswordLastSet).TotalHours
+    Write-Log ("Dernier reset krbtgt : {0} (il y a {1:N1} jours)." -f $krbtgt.PasswordLastSet, ($ageHours / 24))
 }
 
-Write-Log "The script is finished."
+$state = Get-ResetState
+$stateIsCurrent = $false
+if ($state -and $state.Domain -eq $domain.DNSRoot -and $krbtgt.PasswordLastSet) {
+    # L'état n'est valable que si personne n'a changé le mot de passe depuis (reset manuel, autre outil...)
+    $stateIsCurrent = ([datetime]$state.PasswordLastSet).ToUniversalTime() -eq $krbtgt.PasswordLastSet.ToUniversalTime()
+}
 
-# View log file contents
-Get-Content -Path $logFilePath
+$nextStage = 0
+if ($stateIsCurrent -and $state.Stage -eq 1) {
+    if ($ageHours -ge $SecondResetDelayHours) {
+        $nextStage = 2
+    } else {
+        Write-Log ("Reset n°1 fait il y a {0:N1} h ; reset n°2 prévu après {1} h. Rien à faire." -f $ageHours, $SecondResetDelayHours)
+    }
+} elseif ($Force -or $ageHours -ge ($FirstResetAgeDays * 24)) {
+    # Garde-fou (même avec -Force) : jamais deux resets plus rapprochés que -SecondResetDelayHours
+    if ($ageHours -lt $SecondResetDelayHours) {
+        Write-Log ("Dernier reset il y a {0:N1} h seulement (< {1} h) : par prudence, pas de reset." -f $ageHours, $SecondResetDelayHours) -Level WARN
+    } else {
+        $nextStage = 1
+    }
+} else {
+    Write-Log "Mot de passe krbtgt de moins de $FirstResetAgeDays jours. Rien à faire."
+}
+
+if ($nextStage -eq 0) {
+    Write-Log "Fin du script (code 0)."
+    exit 0
+}
+
+# --------------------------------------------------------------------------------------------
+# 3. Reset sur le PDC puis réplication ciblée et vérification
+# --------------------------------------------------------------------------------------------
+if (-not $PSCmdlet.ShouldProcess("krbtgt ($($domain.DNSRoot)) sur $pdc", "Reset n°$nextStage du mot de passe")) {
+    Write-Log "Simulation (-WhatIf) : reset n°$nextStage non exécuté."
+    Write-Log "Fin du script (code 0)."
+    exit 0
+}
+
+try {
+    $securePw = ConvertTo-SecureString (New-RandomPassword -Length 32) -AsPlainText -Force
+    Set-ADAccountPassword -Identity $krbtgt.DistinguishedName -Server $pdc -Reset -NewPassword $securePw -Confirm:$false
+    $securePw.Dispose()
+    $newPwdLastSet = (Get-ADUser -Identity $krbtgt.DistinguishedName -Server $pdc -Properties PasswordLastSet).PasswordLastSet
+    Write-Log "Reset n°$nextStage effectué sur $pdc (PasswordLastSet = $newPwdLastSet)." -Level OK
+} catch {
+    Stop-Script "Échec du reset n°$nextStage sur $pdc : $($_.Exception.Message)"
+}
+
+# Après le reset n°2 le cycle est terminé : on enregistre l'étape 2, le prochain passage repartira sur un reset n°1
+Save-ResetState -Stage $nextStage -PasswordLastSet $newPwdLastSet
+
+if (-not (Sync-KrbtgtToAllDCs -ExpectedPwdLastSet $newPwdLastSet)) {
+    Stop-Script "La nouvelle clé krbtgt n'est pas présente sur tous les DC. Vérifier la réplication AVANT le prochain reset." -Code 2
+}
+
+if ($nextStage -eq 1) {
+    Write-Log ("Reset n°2 à lancer à partir du {0}." -f $newPwdLastSet.AddHours($SecondResetDelayHours))
+} else {
+    Write-Log "Cycle terminé : les deux anciennes clés krbtgt sont invalidées."
+}
+Write-Log "Fin du script (code 0)."
+exit 0
